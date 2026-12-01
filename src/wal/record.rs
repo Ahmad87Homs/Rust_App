@@ -1,16 +1,18 @@
-pub struct WalRecord{
+use crc32fast::hash;
+#[derive(Debug, PartialEq)]
+pub struct WalRecord {
     timestamp: u64,
     key: Vec<u8>,
     value: Vec<u8>,
 }
 
 impl WalRecord {
-    pub fn new(
-        timestamp: u64,
-        key: Vec<u8>,
-        value: Vec<u8>,
-    ) -> Self {
-        Self { timestamp, key, value }
+    pub fn new(timestamp: u64, key: Vec<u8>, value: Vec<u8>) -> Self {
+        Self {
+            timestamp,
+            key,
+            value,
+        }
     }
 
 pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -21,7 +23,8 @@ pub fn encode(&self) -> Result<Vec<u8>, String> {
         .map_err(|_| "Value is too large".to_string())?;
 
     let record_size = 4usize
-        .checked_add(8)
+        .checked_add(4) // CRC32
+        .and_then(|n| n.checked_add(8))
         .and_then(|n| n.checked_add(4))
         .and_then(|n| n.checked_add(self.key.len()))
         .and_then(|n| n.checked_add(4))
@@ -33,6 +36,10 @@ pub fn encode(&self) -> Result<Vec<u8>, String> {
 
     let mut data = Vec::with_capacity(record_size as usize);
 
+    // Reserve CRC32.
+    data.extend_from_slice(&0u32.to_le_bytes());
+
+    // Encode record fields.
     data.extend_from_slice(&record_size.to_le_bytes());
     data.extend_from_slice(&self.timestamp.to_le_bytes());
     data.extend_from_slice(&key_len.to_le_bytes());
@@ -40,86 +47,56 @@ pub fn encode(&self) -> Result<Vec<u8>, String> {
     data.extend_from_slice(&value_len.to_le_bytes());
     data.extend_from_slice(&self.value);
 
+    // Calculate CRC32, excluding the checksum itself.
+    let checksum = crc32fast::hash(&data[4..]);
+
+    // Replace the reserved checksum.
+    data[0..4].copy_from_slice(&checksum.to_le_bytes());
+
     Ok(data)
+    }
+
+// Minimum record size:
+// CRC(4) + Size(4) + Timestamp(8)
+// + Key length(4) + Value length(4)
+if data.len() < 24 {
+    return Err("Incomplete record".to_string());
 }
 
+// Read stored checksum.
+let stored_crc = u32::from_le_bytes(
+    data[0..4].try_into()
+        .map_err(|_| "Invalid checksum field")?
+);
 
-pub fn decode(data: &[u8]) -> Result<Self, String> {
-    // Step 1: Read the total record size.
-    if data.len() < 4 {
-        return Err("Incomplete record header".to_string());
-    }
+// Calculate checksum.
+let calculated_crc = crc32fast::hash(&data[4..]);
 
-    let record_size = u32::from_le_bytes(
-        data[0..4].try_into().unwrap()
-    ) as usize;
-
-    // Step 2: Validate record size.
-    if record_size != data.len() {
-        return Err("Record size mismatch".to_string());
-    }
-
-    // Minimum: size(4) + timestamp(8) + key_len(4) + value_len(4)
-    if record_size < 20 {
-        return Err("Invalid record size".to_string());
-    }
-
-    let mut offset = 4;
-
-    // Step 3: Read timestamp.
-    let timestamp = u64::from_le_bytes(
-        data[offset..offset + 8].try_into().unwrap()
-    );
-
-    offset += 8;
-
-    // Step 4: Read key length.
-    let key_len = u32::from_le_bytes(
-        data[offset..offset + 4].try_into().unwrap()
-    ) as usize;
-
-    offset += 4;
-
-    // Step 5: Read key.
-    let key_end = offset.checked_add(key_len)
-        .ok_or("Key length overflow")?;
-
-    if key_end > record_size {
-        return Err("Key exceeds record boundary".to_string());
-    }
-
-    let key = data[offset..key_end].to_vec();
-    offset = key_end;
-
-    // Step 6: Read value length.
-    let value_len_end = offset.checked_add(4)
-        .ok_or("Value length offset overflow")?;
-
-    if value_len_end > record_size {
-        return Err("Missing value length".to_string());
-    }
-
-    let value_len = u32::from_le_bytes(
-        data[offset..value_len_end].try_into().unwrap()
-    ) as usize;
-
-    offset = value_len_end;
-
-    // Step 7: Read value.
-    let value_end = offset.checked_add(value_len)
-        .ok_or("Value length overflow")?;
-
-    if value_end != record_size {
-        return Err("Value length or record size mismatch".to_string());
-    }
-
-    let value = data[offset..value_end].to_vec();
-
-    Ok(Self {
-        timestamp,
-        key,
-        value,
-    })
+if stored_crc != calculated_crc {
+    return Err("CRC32 checksum mismatch".to_string());
+}
 }
 
+fn read_u32(data: &[u8], offset: &mut usize) -> Result<u32, String> {
+    let end = offset.checked_add(4).ok_or("Offset overflow")?;
+
+    let bytes = data.get(*offset..end).ok_or("Unexpected end of record")?;
+
+    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| "Invalid u32")?);
+
+    *offset = end;
+
+    Ok(value)
+}
+
+fn read_u64(data: &[u8], offset: &mut usize) -> Result<u64, String> {
+    let end = offset.checked_add(8).ok_or("Offset overflow")?;
+
+    let bytes = data.get(*offset..end).ok_or("Unexpected end of record")?;
+
+    let value = u64::from_le_bytes(bytes.try_into().map_err(|_| "Invalid u64")?);
+
+    *offset = end;
+
+    Ok(value)
 }
