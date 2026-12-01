@@ -1,5 +1,5 @@
 [package]
-name = "Rust_WebApp"
+name = "lsm_tree"
 version = "0.1.0"
 edition = "2024"
 
