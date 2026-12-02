@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lsm_tree"
+name = "mini_lsm"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
