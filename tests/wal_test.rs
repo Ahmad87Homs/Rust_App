@@ -1,0 +1,137 @@
+use mini_lsm::index::WalLocation;
+use mini_lsm::wal::reader::WalReader;
+use mini_lsm::wal::record::WalRecord;
+use mini_lsm::wal::writer::WalWriter;
+
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_wal_path() -> std::path::PathBuf {
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    std::env::temp_dir().join(format!("mini-lsm-{id}.log"))
+}
+
+#[test]
+fn append_and_read_record() {
+    let path = temp_wal_path();
+
+    let record = WalRecord::new(1000, b"name".to_vec(), b"Ahmad".to_vec());
+
+    let location = {
+        let mut writer = WalWriter::open(&path).unwrap();
+        writer.append(&record).unwrap()
+    };
+
+    let mut reader = WalReader::open(&path).unwrap();
+    let recovered = reader.read_record(location).unwrap();
+
+    assert_eq!(recovered, record);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn append_multiple_records() {
+    let path = temp_wal_path();
+
+    let first = WalRecord::new(1000, b"name".to_vec(), b"Ahmad".to_vec());
+    let second = WalRecord::new(2000, b"name".to_vec(), b"Ali".to_vec());
+
+    let locations = {
+        let mut writer = WalWriter::open(&path).unwrap();
+
+        let first_location = writer.append(&first).unwrap();
+        let second_location = writer.append(&second).unwrap();
+
+        (first_location, second_location)
+    };
+
+    assert!(locations.1.offset > locations.0.offset);
+
+    let mut reader = WalReader::open(&path).unwrap();
+
+    assert_eq!(reader.read_record(locations.0).unwrap(), first);
+    assert_eq!(reader.read_record(locations.1).unwrap(), second);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn writer_reopens_at_end_of_existing_wal() {
+    let path = temp_wal_path();
+
+    let first = WalRecord::new(1000, b"key1".to_vec(), b"value1".to_vec());
+    let second = WalRecord::new(2000, b"key2".to_vec(), b"value2".to_vec());
+
+    let first_location = {
+        let mut writer = WalWriter::open(&path).unwrap();
+        writer.append(&first).unwrap()
+    };
+
+    let second_location = {
+        let mut writer = WalWriter::open(&path).unwrap();
+        writer.append(&second).unwrap()
+    };
+
+    assert!(second_location.offset > first_location.offset);
+
+    let mut reader = WalReader::open(&path).unwrap();
+
+    assert_eq!(reader.read_record(first_location).unwrap(), first);
+    assert_eq!(reader.read_record(second_location).unwrap(), second);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn append_returns_contiguous_locations() {
+    let path = temp_wal_path();
+
+    let first = WalRecord::new(1000, b"a".to_vec(), b"1".to_vec());
+    let second = WalRecord::new(2000, b"b".to_vec(), b"2".to_vec());
+    let first_size = u32::try_from(first.encode().unwrap().len()).unwrap();
+
+    let (first_location, second_location) = {
+        let mut writer = WalWriter::open(&path).unwrap();
+
+        (
+            writer.append(&first).unwrap(),
+            writer.append(&second).unwrap(),
+        )
+    };
+
+    assert_eq!(first_location.offset, 0);
+    assert_eq!(first_location.record_size, first_size);
+    assert_eq!(second_location.offset, u64::from(first_size));
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn reader_rejects_invalid_location_size() {
+    let path = temp_wal_path();
+
+    {
+        let mut writer = WalWriter::open(&path).unwrap();
+        writer
+            .append(&WalRecord::new(0, b"k".to_vec(), b"v".to_vec()))
+            .unwrap();
+    }
+
+    let mut reader = WalReader::open(&path).unwrap();
+
+    for record_size in [0u32, 64 * 1024 * 1024 + 1] {
+        let location = WalLocation {
+            offset: 0,
+            record_size,
+        };
+
+        assert!(reader.read_record(location).is_err());
+    }
+
+    fs::remove_file(path).unwrap();
+}

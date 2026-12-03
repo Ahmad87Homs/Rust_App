@@ -1,3 +1,4 @@
 fn main() {
-    println!("Hello, world!");
+    println!("mini-LSM engine");
+    println!("Development environment is ready.");
 }
