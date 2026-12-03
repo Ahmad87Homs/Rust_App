@@ -25,6 +25,18 @@ impl WalRecord {
         }
     }
 
+    pub fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, WalError> {
         let key_len = u32::try_from(self.key.len())
             .map_err(|_| WalError::InvalidRecord("key is too large".to_string()))?;
