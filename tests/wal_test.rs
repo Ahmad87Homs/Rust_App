@@ -4,15 +4,25 @@ use mini_lsm::wal::record::WalRecord;
 use mini_lsm::wal::writer::WalWriter;
 
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
 fn temp_wal_path() -> std::path::PathBuf {
-    let id = SystemTime::now()
+    // The clock alone is not unique enough: Windows clock resolution can give
+    // two parallel tests the same timestamp. Combine it with the process id
+    // and a per-process counter so every test gets its own file.
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let sequence = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
 
-    std::env::temp_dir().join(format!("mini-lsm-{id}.log"))
+    std::env::temp_dir().join(format!(
+        "mini-lsm-{}-{nanos}-{sequence}.log",
+        std::process::id()
+    ))
 }
 
 #[test]
