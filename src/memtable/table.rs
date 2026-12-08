@@ -52,4 +52,14 @@ impl Memtable {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Removes and returns every entry in internal-key order.
+    pub fn take_entries(&mut self) -> Vec<(InternalKey, Vec<u8>)> {
+        std::mem::take(&mut self.entries).into_iter().collect()
+    }
+
+    /// Re-inserts entries previously removed by [`Memtable::take_entries`].
+    pub fn restore_entries(&mut self, entries: Vec<(InternalKey, Vec<u8>)>) {
+        self.entries.extend(entries);
+    }
 }

@@ -3,11 +3,69 @@
 A crash-safe, embedded LSM-tree key-value storage engine in Rust,
 developed incrementally as a practical systems-Rust learning project.
 
-> **Status:** Phase 0 --- toolchain and project scaffolding.
+> **Status:** Bitcask storage, the TCP server and log compaction are complete
+> and covered by `scripts/e2e.sh`. The core LSM path is also in place:
+> internal keys, a `BTreeMap` memtable, prefix-compressed SSTable blocks, an
+> index and footer, memtable flush, and full L0 compaction, covered by
+> `scripts/lsm_e2e.sh`. The LSM layer has no WAL or manifest yet.
 >
 > **Learning project, not production software.** The objective is to
 > learn idiomatic Rust and systems engineering through a real storage
 > engine, not to match RocksDB.
+
+------------------------------------------------------------------------
+
+## Current implementation
+
+Two storage paths coexist while the LSM engine is being built.
+
+-   **Bitcask engine (`Db`)** --- append-only WAL, in-memory hash index,
+    CRC32 records, torn-tail recovery, and log compaction. The existing
+    TCP server runs this engine.
+-   **LSM engine (`LsmDb`)** --- internal keys with sequence numbers, a
+    `BTreeMap` memtable, prefix-compressed data blocks with restart
+    points, an SSTable index block and footer, memtable flush, and full
+    compaction of all SSTables.
+
+The LSM engine is exercised through a line-oriented REPL:
+
+``` bash
+cargo run --bin lsm -- /tmp/lsm-demo
+```
+
+Commands: `PUT key value`, `GET key`, `DEL key`, `FLUSH`, `COMPACT`,
+`STATS`, `PING`, `QUIT`.
+
+Run the end-to-end scripts:
+
+``` bash
+bash scripts/e2e.sh        # Bitcask engine + TCP server + log compaction
+bash scripts/lsm_e2e.sh    # LSM flush, reopen and full compaction
+```
+
+### LSM compaction semantics
+
+-   All current SSTables are merged into one.
+-   The newest visible version of each user key is kept; older versions
+    are dropped.
+-   Tombstones are retained. Without a manifest, deleting tombstones
+    while old SSTables may still be present after a crash could
+    resurrect an older value.
+-   The new SSTable is written to a temporary file, synced, renamed into
+    place, and then old files are removed. A crash before the rename
+    leaves the old file set intact; a crash after the rename but before
+    old-file cleanup leaves duplicates that reads resolve newest-first.
+    A manifest and version set are the next durability step.
+
+### LSM limitations
+
+-   Unflushed memtable writes are not crash-safe: there is no LSM WAL
+    yet.
+-   Compaction is full (all SSTables to one file), not leveled.
+-   SSTables are read fully into memory; there is no block cache or bloom
+    filter yet.
+-   The TCP server still uses the Bitcask engine; wiring it to `LsmDb`
+    comes after the LSM WAL and manifest.
 
 ------------------------------------------------------------------------
 
