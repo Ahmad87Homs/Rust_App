@@ -6,6 +6,7 @@ pub mod lsm;
 pub mod memtable;
 pub mod options;
 pub mod server;
+pub mod shared;
 pub mod snapshot;
 pub mod sstable;
 mod time;
@@ -14,5 +15,6 @@ pub mod wal;
 pub mod write_batch;
 
 pub use options::{CrashPoint, Options, SyncMode};
+pub use shared::{DbStats, MaintenanceConfig, MaintenanceHandle, SharedDb};
 pub use snapshot::Snapshot;
 pub use write_batch::WriteBatch;
