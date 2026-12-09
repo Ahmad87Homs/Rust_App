@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::error::WalError;
 use crate::fs_util::sync_dir;
 use crate::memtable::{InternalKey, MAX_SEQUENCE, Memtable, ValueKind};
+use crate::snapshot::{ScanResult, Snapshot};
 use crate::sstable::{SSTableReader, SSTableWriter};
 use crate::time::unix_millis;
 use crate::version::{FileMeta, Manifest, Version};
@@ -110,6 +111,22 @@ impl LsmDb {
         }
 
         Ok(None)
+    }
+
+    /// Captures a stable view of the current memtable and SSTables.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::new(
+            self.memtable.clone(),
+            Arc::clone(&self.version),
+            self.next_sequence.saturating_sub(1),
+        )
+    }
+
+    /// Returns live key/value pairs in ascending key order.
+    ///
+    /// `start` is inclusive and `end` is exclusive; either may be unbounded.
+    pub fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> ScanResult {
+        self.snapshot().scan(start, end)
     }
 
     /// Writes the current memtable to a new level-0 SSTable.

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::internal_key::{InternalKey, MAX_SEQUENCE, ValueKind};
 
 /// An in-memory sorted table of internal records.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Memtable {
     entries: BTreeMap<InternalKey, Vec<u8>>,
 }
@@ -51,6 +51,14 @@ impl Memtable {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns a copy of every entry in internal-key order.
+    pub fn entries(&self) -> Vec<(InternalKey, Vec<u8>)> {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
     }
 
     /// Removes and returns every entry in internal-key order.
