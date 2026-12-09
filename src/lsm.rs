@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::WalError;
 use crate::fs_util::sync_dir;
 use crate::memtable::{InternalKey, MAX_SEQUENCE, Memtable, ValueKind};
-use crate::options::{Options, SyncMode};
+use crate::options::{CrashPoint, Options, SyncMode};
 use crate::snapshot::{ScanResult, Snapshot};
 use crate::sstable::{SSTableReader, SSTableWriter};
 use crate::time::unix_millis;
@@ -62,8 +63,9 @@ impl LsmDb {
 
         let wal_path = dir.join(WAL_FILE_NAME);
         let mut memtable = Memtable::new();
-        let max_wal_sequence = replay_wal(&wal_path, &mut memtable)?;
-        let max_sequence = version.max_sequence().max(max_wal_sequence);
+        let flushed_sequence = version.max_sequence();
+        let max_wal_sequence = replay_wal(&wal_path, &mut memtable, flushed_sequence)?;
+        let max_sequence = flushed_sequence.max(max_wal_sequence);
 
         // Compute the next number before orphan cleanup so a deleted orphan's
         // number is never reused.
@@ -89,6 +91,18 @@ impl LsmDb {
 
     pub fn options(&self) -> Options {
         self.options
+    }
+
+    fn maybe_crash(&mut self, point: CrashPoint) -> Result<(), WalError> {
+        if self.options.crash_after == Some(point) {
+            self.options.crash_after = None;
+
+            return Err(WalError::Io(io::Error::other(format!(
+                "injected crash at {point:?}"
+            ))));
+        }
+
+        Ok(())
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), WalError> {
@@ -224,6 +238,14 @@ impl LsmDb {
             }
         };
 
+        if let Err(error) = self.maybe_crash(CrashPoint::FlushAfterTableSync) {
+            // The table is an orphan because the manifest was never changed.
+            // Restore the memtable so this live handle remains usable; a
+            // restart will replay the WAL and remove the orphan.
+            self.memtable.restore_entries(entries);
+            return Err(error);
+        }
+
         let meta = FileMeta { number, level: 0 };
         let new_version = self.version.with_file(meta, Arc::clone(&reader));
         let metas = new_version.metas();
@@ -238,9 +260,12 @@ impl LsmDb {
 
         self.version = Arc::new(new_version);
 
+        self.maybe_crash(CrashPoint::FlushAfterManifestCommit)?;
+
         // The SSTable is durable and installed, so the log records it covers
         // can be discarded. A crash between these two steps merely replays
-        // records that are already in the table; duplicate versions are safe.
+        // records that are already in the table; recovery skips those
+        // sequences, so duplicate versions are harmless.
         self.wal_writer.reset()?;
         self.wal_dirty = false;
 
@@ -291,6 +316,7 @@ impl LsmDb {
         if live.is_empty() {
             self.manifest.commit(&[])?;
             self.version = Arc::new(Version::empty());
+            self.maybe_crash(CrashPoint::CompactAfterManifestCommit)?;
             remove_old_files(&self.dir, &old_version, number)?;
             sync_dir(&self.dir)?;
 
@@ -317,6 +343,8 @@ impl LsmDb {
             }
         };
 
+        self.maybe_crash(CrashPoint::CompactAfterTableSync)?;
+
         let new_version = Version::from_files(vec![(FileMeta { number, level: 1 }, reader)]);
         let metas = new_version.metas();
 
@@ -325,6 +353,7 @@ impl LsmDb {
         self.manifest.commit(&metas)?;
 
         self.version = Arc::new(new_version);
+        self.maybe_crash(CrashPoint::CompactAfterManifestCommit)?;
 
         remove_old_files(&self.dir, &old_version, number)?;
         sync_dir(&self.dir)?;
@@ -655,7 +684,11 @@ fn read_u32(data: &[u8], offset: &mut usize) -> Result<usize, WalError> {
 ///
 /// Returns the highest sequence number found in the log, or zero when the log
 /// is missing or empty.
-fn replay_wal(path: &Path, memtable: &mut Memtable) -> Result<u64, WalError> {
+fn replay_wal(
+    path: &Path,
+    memtable: &mut Memtable,
+    flushed_sequence: u64,
+) -> Result<u64, WalError> {
     if !path.exists() {
         return Ok(0);
     }
@@ -666,6 +699,15 @@ fn replay_wal(path: &Path, memtable: &mut Memtable) -> Result<u64, WalError> {
 
     for entry in &scan.entries {
         for (sequence, kind, key, value) in decode_wal_operations(&entry.record)? {
+            max_sequence = max_sequence.max(sequence);
+
+            // A flush commits its manifest record before truncating the WAL.
+            // If the process stopped in between, these records are already in
+            // an SSTable and must not be applied twice.
+            if sequence <= flushed_sequence {
+                continue;
+            }
+
             match kind {
                 ValueKind::Put => {
                     memtable.put(sequence, key, value);
@@ -675,8 +717,6 @@ fn replay_wal(path: &Path, memtable: &mut Memtable) -> Result<u64, WalError> {
                     memtable.delete(sequence, key);
                 }
             }
-
-            max_sequence = max_sequence.max(sequence);
         }
     }
 

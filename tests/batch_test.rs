@@ -290,4 +290,5 @@ fn options_default_to_synchronous_writes() {
     assert_eq!(options.sync, SyncMode::Always);
     assert_eq!(options.flush_threshold, 1024);
     assert_eq!(options.l0_compaction_trigger, 4);
+    assert_eq!(options.crash_after, None);
 }

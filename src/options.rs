@@ -8,6 +8,19 @@ pub enum SyncMode {
     Never,
 }
 
+/// A deliberate failure point used by crash-recovery tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// Fail after a flushed SSTable is synced but before the manifest commits.
+    FlushAfterTableSync,
+    /// Fail after the flush manifest commit but before the WAL is truncated.
+    FlushAfterManifestCommit,
+    /// Fail after a compacted SSTable is synced but before the manifest commits.
+    CompactAfterTableSync,
+    /// Fail after the compaction manifest commit but before old files are removed.
+    CompactAfterManifestCommit,
+}
+
 /// Configuration for an [`crate::lsm::LsmDb`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -17,6 +30,8 @@ pub struct Options {
     pub flush_threshold: usize,
     /// Number of level-0 tables that should trigger background compaction.
     pub l0_compaction_trigger: usize,
+    /// One-shot fault injection for recovery tests.
+    pub crash_after: Option<CrashPoint>,
 }
 
 impl Default for Options {
@@ -25,6 +40,7 @@ impl Default for Options {
             sync: SyncMode::Always,
             flush_threshold: 1024,
             l0_compaction_trigger: 4,
+            crash_after: None,
         }
     }
 }

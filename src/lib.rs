@@ -13,6 +13,6 @@ pub mod version;
 pub mod wal;
 pub mod write_batch;
 
-pub use options::{Options, SyncMode};
+pub use options::{CrashPoint, Options, SyncMode};
 pub use snapshot::Snapshot;
 pub use write_batch::WriteBatch;
