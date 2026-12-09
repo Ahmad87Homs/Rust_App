@@ -92,6 +92,40 @@ impl WalWriter {
             record_size,
         })
     }
+
+    /// Truncates the log to zero bytes and rewinds the writer.
+    ///
+    /// This is used after a memtable has been made durable in an SSTable. The
+    /// truncation is synchronized so a restart sees an empty log rather than
+    /// stale records. If the truncation fails, the writer is poisoned because
+    /// its position may no longer match the file contents.
+    pub fn reset(&mut self) -> Result<(), WalError> {
+        if self.poisoned {
+            return Err(WalError::WriterPoisoned);
+        }
+
+        if let Err(error) = self.file.set_len(0) {
+            self.poisoned = true;
+
+            return Err(error.into());
+        }
+
+        if let Err(error) = self.file.seek(SeekFrom::Start(0)) {
+            self.poisoned = true;
+
+            return Err(error.into());
+        }
+
+        if let Err(error) = self.file.sync_all() {
+            self.poisoned = true;
+
+            return Err(error.into());
+        }
+
+        self.current_offset = 0;
+
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

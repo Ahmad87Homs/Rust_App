@@ -5,9 +5,9 @@ developed incrementally as a practical systems-Rust learning project.
 
 > **Status:** Bitcask storage, the TCP server and log compaction are complete
 > and covered by `scripts/e2e.sh`. The core LSM path is also in place:
-> internal keys, a `BTreeMap` memtable, prefix-compressed SSTable blocks, an
-> index and footer, memtable flush, and full L0 compaction, covered by
-> `scripts/lsm_e2e.sh`. The LSM layer has no WAL or manifest yet.
+> internal keys, a `BTreeMap` memtable, a per-operation WAL, prefix-compressed
+> SSTable blocks, an index and footer, memtable flush, and full L0 compaction,
+> covered by `scripts/lsm_e2e.sh`. The LSM layer still has no manifest.
 >
 > **Learning project, not production software.** The objective is to
 > learn idiomatic Rust and systems engineering through a real storage
@@ -23,9 +23,9 @@ Two storage paths coexist while the LSM engine is being built.
     CRC32 records, torn-tail recovery, and log compaction. The existing
     TCP server runs this engine.
 -   **LSM engine (`LsmDb`)** --- internal keys with sequence numbers, a
-    `BTreeMap` memtable, prefix-compressed data blocks with restart
-    points, an SSTable index block and footer, memtable flush, and full
-    compaction of all SSTables.
+    `BTreeMap` memtable, a synchronous per-operation WAL, prefix-compressed
+    data blocks with restart points, an SSTable index block and footer,
+    memtable flush, and full compaction of all SSTables.
 
 The LSM engine is exercised through a line-oriented REPL:
 
@@ -40,8 +40,27 @@ Run the end-to-end scripts:
 
 ``` bash
 bash scripts/e2e.sh        # Bitcask engine + TCP server + log compaction
-bash scripts/lsm_e2e.sh    # LSM flush, reopen and full compaction
+bash scripts/lsm_e2e.sh    # LSM WAL replay, flush, reopen and full compaction
 ```
+
+### LSM write-ahead log
+
+Each `PUT` and `DEL` is appended to `000001.wal` and synchronized before
+the in-memory memtable is updated. An acknowledged write therefore
+survives a process exit even without `FLUSH`.
+
+-   The WAL reuses the existing checksummed record format. The record key
+    is the user key; the value holds `kind || sequence || value`, so the
+    generic WAL layer stays unaware of LSM metadata.
+-   On open, the log is scanned in order and replayed into the memtable.
+    An incomplete final record is truncated; a complete record with a bad
+    checksum is reported as corruption.
+-   Replay also recovers the highest sequence number, so new writes never
+    reuse a sequence number after a restart.
+-   After a successful flush has installed and synced its SSTable, the
+    WAL is truncated. A crash between installing the SSTable and
+    truncating the log replays records that are already in the table;
+    those duplicate versions are harmless and are removed by compaction.
 
 ### LSM compaction semantics
 
@@ -59,13 +78,16 @@ bash scripts/lsm_e2e.sh    # LSM flush, reopen and full compaction
 
 ### LSM limitations
 
--   Unflushed memtable writes are not crash-safe: there is no LSM WAL
-    yet.
+-   There is no manifest or version set yet: the SSTable set is
+    rediscovered by scanning the directory, and tombstones cannot be
+    removed safely.
 -   Compaction is full (all SSTables to one file), not leveled.
+-   Writes are durable one record at a time; there are no atomic
+    multi-key batches yet.
 -   SSTables are read fully into memory; there is no block cache or bloom
     filter yet.
 -   The TCP server still uses the Bitcask engine; wiring it to `LsmDb`
-    comes after the LSM WAL and manifest.
+    comes after the manifest.
 
 ------------------------------------------------------------------------
 

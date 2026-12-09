@@ -122,6 +122,38 @@ fn append_returns_contiguous_locations() {
 }
 
 #[test]
+fn reset_truncates_the_log_and_allows_new_appends() {
+    let path = temp_wal_path();
+
+    {
+        let mut writer = WalWriter::open(&path).unwrap();
+
+        writer
+            .append(&WalRecord::new(1000, b"old".to_vec(), b"value".to_vec()))
+            .unwrap();
+
+        writer.reset().unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        let location = writer
+            .append(&WalRecord::new(2000, b"new".to_vec(), b"value".to_vec()))
+            .unwrap();
+
+        assert_eq!(location.offset, 0);
+    }
+
+    let mut reader = WalReader::open(&path).unwrap();
+    let scan = reader.scan().unwrap();
+
+    assert_eq!(scan.entries.len(), 1);
+    assert_eq!(scan.entries[0].record.key(), b"new");
+    assert_eq!(scan.entries[0].record.value(), b"value");
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn reader_rejects_invalid_location_size() {
     let path = temp_wal_path();
 

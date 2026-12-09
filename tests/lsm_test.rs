@@ -1,6 +1,7 @@
 use mini_lsm::lsm::LsmDb;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,6 +45,10 @@ fn count_files_with_extension(dir: &Path, extension: &str) -> usize {
             entry.path().extension().and_then(|value| value.to_str()) == Some(extension)
         })
         .count()
+}
+
+fn wal_path(dir: &Path) -> PathBuf {
+    dir.join("000001.wal")
 }
 
 #[test]
@@ -269,6 +274,162 @@ fn deleting_a_missing_key_is_safe() {
 
     db.flush().unwrap();
     assert_eq!(db.get(b"missing").unwrap(), None);
+
+    cleanup(&dir);
+}
+
+#[test]
+fn unflushed_put_survives_reopen() {
+    let dir = temp_dir("lsm-wal-put");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+        db.put(b"a", b"1").unwrap();
+        // No flush: the write must come back from the WAL.
+    }
+
+    {
+        let db = LsmDb::open(&dir).unwrap();
+
+        assert_eq!(db.memtable_len(), 1);
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    cleanup(&dir);
+}
+
+#[test]
+fn unflushed_overwrite_after_flush_survives_reopen() {
+    let dir = temp_dir("lsm-wal-overwrite");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+
+        db.put(b"a", b"1").unwrap();
+        db.flush().unwrap();
+        db.put(b"a", b"2").unwrap();
+    }
+
+    {
+        let db = LsmDb::open(&dir).unwrap();
+
+        assert_eq!(db.memtable_len(), 1);
+        assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
+    }
+
+    cleanup(&dir);
+}
+
+#[test]
+fn unflushed_delete_survives_reopen() {
+    let dir = temp_dir("lsm-wal-delete");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+
+        db.put(b"a", b"1").unwrap();
+        db.flush().unwrap();
+        db.delete(b"a").unwrap();
+        // No flush after the delete: the tombstone lives only in the WAL.
+    }
+
+    {
+        let db = LsmDb::open(&dir).unwrap();
+
+        assert_eq!(db.memtable_len(), 1);
+        assert_eq!(db.get(b"a").unwrap(), None);
+    }
+
+    cleanup(&dir);
+}
+
+#[test]
+fn flush_truncates_the_wal() {
+    let dir = temp_dir("lsm-wal-reset");
+
+    let mut db = LsmDb::open(&dir).unwrap();
+
+    db.put(b"a", b"1").unwrap();
+
+    let before = fs::metadata(wal_path(&dir)).unwrap().len();
+    assert!(before > 0);
+
+    db.flush().unwrap();
+
+    assert_eq!(fs::metadata(wal_path(&dir)).unwrap().len(), 0);
+
+    cleanup(&dir);
+}
+
+#[test]
+fn torn_wal_tail_is_truncated_on_open() {
+    let dir = temp_dir("lsm-wal-torn");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+        db.put(b"a", b"1").unwrap();
+    }
+
+    let path = wal_path(&dir);
+    let valid_len = fs::metadata(&path).unwrap().len();
+
+    {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0xde, 0xad, 0xbe]).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    {
+        let db = LsmDb::open(&dir).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    assert_eq!(fs::metadata(&path).unwrap().len(), valid_len);
+
+    cleanup(&dir);
+}
+
+#[test]
+fn corrupt_wal_record_fails_open() {
+    let dir = temp_dir("lsm-wal-corrupt");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+        db.put(b"a", b"1").unwrap();
+    }
+
+    let path = wal_path(&dir);
+    let mut data = fs::read(&path).unwrap();
+    let last = data.len() - 1;
+    data[last] ^= 0xff;
+    fs::write(&path, &data).unwrap();
+
+    assert!(LsmDb::open(&dir).is_err());
+
+    cleanup(&dir);
+}
+
+#[test]
+fn sequence_numbers_recover_from_the_wal() {
+    let dir = temp_dir("lsm-wal-sequence");
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+        db.put(b"a", b"1").unwrap();
+        // No flush: sequence 1 exists only in the WAL.
+    }
+
+    {
+        let mut db = LsmDb::open(&dir).unwrap();
+
+        assert_eq!(db.next_sequence(), 2);
+
+        db.put(b"a", b"2").unwrap();
+
+        assert_eq!(db.next_sequence(), 3);
+        assert_eq!(db.get_at(b"a", 1).unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.get_at(b"a", 2).unwrap(), Some(b"2".to_vec()));
+    }
 
     cleanup(&dir);
 }

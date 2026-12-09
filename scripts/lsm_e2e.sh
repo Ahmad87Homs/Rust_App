@@ -10,6 +10,10 @@
 #   3. a write after reopen gets a new sequence number, flushes, and compacts;
 #      the newest value must survive (this catches sequence-number reuse)
 #   4. a third process reads the final state, including a deleted key
+#   5. a process writes and deletes without flushing, then exits
+#   6. a new process replays that WAL and sees the value and tombstone
+#   7. flushing the replayed memtable truncates the WAL
+#   8. another process confirms the flushed data and tombstone
 #
 # Run from WSL/Linux:
 #   bash scripts/lsm_e2e.sh
@@ -86,6 +90,16 @@ count_files() {
     local extension="$1"
 
     find "$DATA_DIR" -maxdepth 1 -type f -name "*.$extension" | wc -l | tr -d '[:space:]'
+}
+
+wal_size() {
+    local path="$DATA_DIR/000001.wal"
+
+    if [[ -f "$path" ]]; then
+        wc -c <"$path" | tr -d '[:space:]'
+    else
+        printf '0'
+    fi
 }
 
 run_session() {
@@ -170,6 +184,10 @@ ok "one SSTable remains after compaction"
 [[ "$temp_files" == "0" ]] || fail "expected no temporary files, found $temp_files"
 ok "no temporary files remain"
 
+wal_bytes="$(wal_size)"
+[[ "$wal_bytes" == "0" ]] || fail "expected an empty WAL after flush, found $wal_bytes bytes"
+ok "WAL was truncated after flush"
+
 # ---------------------------------------------------------------------------
 printf '\n[2] a new process reads the compacted state\n'
 # ---------------------------------------------------------------------------
@@ -242,6 +260,81 @@ expect_lines "$output" \
     "VALUE Ali-v3" \
     "NOT_FOUND" \
     "VALUE hello world" \
+    "BYE"
+
+# ---------------------------------------------------------------------------
+printf '\n[5] unflushed writes and a delete are synced to the WAL\n'
+# ---------------------------------------------------------------------------
+
+cat >"$COMMANDS" <<'EOF'
+PUT volatile value
+DEL user:3
+QUIT
+EOF
+
+output="$(run_session 'WAL write session')"
+
+expect_lines "$output" "BYE"
+expect_count "$output" "OK" 2
+
+wal_bytes="$(wal_size)"
+[[ "$wal_bytes" != "0" ]] || fail "expected unflushed WAL records before restart"
+ok "WAL contains unflushed records before restart"
+
+# ---------------------------------------------------------------------------
+printf '\n[6] a new process replays the WAL without an explicit flush\n'
+# ---------------------------------------------------------------------------
+
+cat >"$COMMANDS" <<'EOF'
+GET volatile
+GET user:3
+STATS
+QUIT
+EOF
+
+output="$(run_session 'WAL replay session')"
+
+expect_lines "$output" \
+    "VALUE value" \
+    "NOT_FOUND" \
+    "STATS memtable=2 sstables=1" \
+    "BYE"
+
+# ---------------------------------------------------------------------------
+printf '\n[7] flushing the replayed memtable truncates the WAL\n'
+# ---------------------------------------------------------------------------
+
+cat >"$COMMANDS" <<'EOF'
+FLUSH
+QUIT
+EOF
+
+output="$(run_session 'WAL flush session')"
+
+expect_lines "$output" "BYE"
+expect_count "$output" "OK" 1
+
+wal_bytes="$(wal_size)"
+[[ "$wal_bytes" == "0" ]] || fail "expected the WAL to be empty after flush, found $wal_bytes bytes"
+ok "WAL was truncated after replaying and flushing"
+
+# ---------------------------------------------------------------------------
+printf '\n[8] a final process confirms the flushed WAL data survived\n'
+# ---------------------------------------------------------------------------
+
+cat >"$COMMANDS" <<'EOF'
+GET volatile
+GET user:3
+STATS
+QUIT
+EOF
+
+output="$(run_session 'WAL final session')"
+
+expect_lines "$output" \
+    "VALUE value" \
+    "NOT_FOUND" \
+    "STATS memtable=0 sstables=2" \
     "BYE"
 
 printf '\n=== PASS: %d checks ===\n' "$CHECKS"
