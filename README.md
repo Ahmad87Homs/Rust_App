@@ -3,11 +3,17 @@
 A crash-safe, embedded LSM-tree key-value storage engine in Rust,
 developed incrementally as a practical systems-Rust learning project.
 
-> **Status:** Bitcask storage, the TCP server and log compaction are complete
-> and covered by `scripts/e2e.sh`. The core LSM path is also in place:
-> internal keys, a `BTreeMap` memtable, a per-operation WAL, prefix-compressed
-> SSTable blocks, an index and footer, memtable flush, and full L0 compaction,
-> covered by `scripts/lsm_e2e.sh`. The LSM layer still has no manifest.
+> **Status:** The core LSM engine is implemented. It includes internal keys,
+> a `BTreeMap` memtable, a batch-aware WAL with torn-tail recovery,
+> prefix-compressed SSTables, a manifest-backed version set, snapshots,
+> range scans, atomic `WriteBatch` writes, full compaction, deterministic
+> crash-point recovery, a thread-safe `SharedDb` with background
+> maintenance, and a dedicated TCP server. The Bitcask engine and its
+> server remain available. End-to-end coverage lives in `scripts/e2e.sh`,
+> `scripts/lsm_e2e.sh`, and `scripts/lsm_server_e2e.sh`.
+>
+> **Intentionally out of scope:** the optional unsafe skiplist/arena
+> extension, Tokio, fuzzing, benchmarks, `mmap`, and `io_uring`.
 >
 > **Learning project, not production software.** The objective is to
 > learn idiomatic Rust and systems engineering through a real storage
@@ -17,15 +23,18 @@ developed incrementally as a practical systems-Rust learning project.
 
 ## Current implementation
 
-Two storage paths coexist while the LSM engine is being built.
+Two storage engines coexist.
 
 -   **Bitcask engine (`Db`)** --- append-only WAL, in-memory hash index,
-    CRC32 records, torn-tail recovery, and log compaction. The existing
+    CRC32 records, torn-tail recovery, and log compaction. The original
     TCP server runs this engine.
 -   **LSM engine (`LsmDb`)** --- internal keys with sequence numbers, a
-    `BTreeMap` memtable, a synchronous per-operation WAL, prefix-compressed
-    data blocks with restart points, an SSTable index block and footer,
-    memtable flush, and full compaction of all SSTables.
+    `BTreeMap` memtable, atomic batch WAL records, prefix-compressed data
+    blocks with restart points, an SSTable index block and footer, a
+    manifest-backed version set, memtable flush, full compaction, stable
+    snapshots, and range scans.
+-   **Shared LSM handle (`SharedDb`)** --- a cloneable `Arc<RwLock<LsmDb>>`
+    wrapper with an optional background maintenance thread.
 
 The LSM engine is exercised through a line-oriented REPL:
 
@@ -33,61 +42,79 @@ The LSM engine is exercised through a line-oriented REPL:
 cargo run --bin lsm -- /tmp/lsm-demo
 ```
 
-Commands: `PUT key value`, `GET key`, `DEL key`, `FLUSH`, `COMPACT`,
-`STATS`, `PING`, `QUIT`.
+Commands: `PUT key value`, `GET key`, `DEL key`,
+`SCAN [start] [end]`, `FLUSH`, `COMPACT`, `STATS`, `PING`, `QUIT`.
 
 Run the end-to-end scripts:
 
 ``` bash
-bash scripts/e2e.sh        # Bitcask engine + TCP server + log compaction
-bash scripts/lsm_e2e.sh    # LSM WAL replay, flush, reopen and full compaction
+bash scripts/e2e.sh            # Bitcask engine + TCP server + log compaction
+bash scripts/lsm_e2e.sh        # LSM WAL replay, snapshots, scans, flush, compaction
+bash scripts/lsm_server_e2e.sh # LSM TCP server, restart, WAL and manifest recovery
 ```
 
 ### LSM write-ahead log
 
-Each `PUT` and `DEL` is appended to `000001.wal` and synchronized before
-the in-memory memtable is updated. An acknowledged write therefore
-survives a process exit even without `FLUSH`.
+Each `PUT`, `DEL`, and `WriteBatch` is appended to `000001.wal` before the
+in-memory memtable is updated. With the default `SyncMode::Always`, the
+append is synchronized before the call returns. An acknowledged write
+therefore survives a process exit even without `FLUSH`.
+`SyncMode::Never` skips the per-write `sync_data` call but still writes the
+record to the operating system.
 
--   The WAL reuses the existing checksummed record format. The record key
-    is the user key; the value holds `kind || sequence || value`, so the
-    generic WAL layer stays unaware of LSM metadata.
+-   The WAL reuses the existing checksummed record format. A batch payload
+    contains `kind = 2 || first_sequence || operation_count`, followed by
+    `(kind, key, value)` tuples. The decoder also accepts the earlier
+    single-operation form, `kind || sequence || value`, so existing logs
+    remain readable.
+-   All operations in a batch receive contiguous sequence numbers and are
+    recovered together. A complete batch record whose payload is malformed
+    fails open rather than applying a prefix.
 -   On open, the log is scanned in order and replayed into the memtable.
     An incomplete final record is truncated; a complete record with a bad
     checksum is reported as corruption.
--   Replay also recovers the highest sequence number, so new writes never
-    reuse a sequence number after a restart.
+-   Replay recovers the highest sequence number, so new writes never reuse
+    a sequence number after a restart. Records whose sequence is already
+    covered by the installed manifest version are skipped, making
+    recovery idempotent after a flush that committed but did not truncate
+    the WAL.
 -   After a successful flush has installed and synced its SSTable, the
-    WAL is truncated. A crash between installing the SSTable and
-    truncating the log replays records that are already in the table;
-    those duplicate versions are harmless and are removed by compaction.
+    WAL is truncated. A crash between the manifest commit and the
+    truncation therefore replays no duplicate logical writes.
 
 ### LSM compaction semantics
 
--   All current SSTables are merged into one.
+-   All current SSTables are merged into one level-1 table.
 -   The newest visible version of each user key is kept; older versions
     are dropped.
--   Tombstones are retained. Without a manifest, deleting tombstones
-    while old SSTables may still be present after a crash could
-    resurrect an older value.
+-   Tombstones are dropped during a full compaction because the manifest
+    switches atomically to the merged table. Snapshots pin their
+    `Arc<Version>` readers, so deleting old files cannot invalidate a
+    snapshot or a reader that already captured the previous version.
 -   The new SSTable is written to a temporary file, synced, renamed into
-    place, and then old files are removed. A crash before the rename
-    leaves the old file set intact; a crash after the rename but before
-    old-file cleanup leaves duplicates that reads resolve newest-first.
-    A manifest and version set are the next durability step.
+    place, and the directory is synced. The manifest then commits a
+    complete version snapshot and the in-memory version is installed.
+    Only after that are old files removed.
+-   A crash before the manifest commit leaves an unreferenced table that
+    is removed on the next open. A crash after the commit but before
+    old-file cleanup leaves stale files that are also removed on open.
+-   Deterministic crash points cover both flush and compaction, before
+    and after the manifest commit.
 
 ### LSM limitations
 
--   There is no manifest or version set yet: the SSTable set is
-    rediscovered by scanning the directory, and tombstones cannot be
-    removed safely.
 -   Compaction is full (all SSTables to one file), not leveled.
--   Writes are durable one record at a time; there are no atomic
-    multi-key batches yet.
+-   The manifest is append-only and stores complete version snapshots;
+    there is no manifest rewriting or garbage collection yet.
 -   SSTables are read fully into memory; there is no block cache or bloom
     filter yet.
--   The TCP server still uses the Bitcask engine; wiring it to `LsmDb`
-    comes after the manifest.
+-   There is one writer at a time behind `RwLock`; there is no group
+    commit, write stall, or immutable-memtable pipeline. Background
+    maintenance flushes and compacts while holding the write lock.
+-   The LSM TCP server is single-threaded and handles one connection at a
+    time. The Bitcask TCP server remains separate.
+-   The engine is single-process. Atomicity is per `WriteBatch`; there
+    are no cross-batch transactions.
 
 ------------------------------------------------------------------------
 
@@ -196,14 +223,15 @@ progress only by lines of code.
 
 ## 3. Scope and target API
 
-The following is the intended API, not a claim that it is implemented
-yet.
+The following LSM APIs are implemented. `SharedDb` is the thread-safe
+handle; `LsmDb` exposes the same operations for direct single-threaded
+use.
 
 ``` rust
-use mini_lsm::{Db, Options, SyncMode, WriteBatch};
+use mini_lsm::{Options, SharedDb, SyncMode, WriteBatch};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Db::open(
+    let db = SharedDb::open_with_options(
         "/tmp/mydb",
         Options {
             sync: SyncMode::Always,
@@ -216,13 +244,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.delete(b"k1")?;
 
     let mut batch = WriteBatch::new();
-    batch.put(b"a", b"1");
-    batch.put(b"b", b"2");
+    batch.put(b"a", b"1").put(b"b", b"2");
     db.write(batch)?;
 
     let snapshot = db.snapshot();
-    for item in snapshot.scan(b"a"..b"z") {
-        let (key, value) = item?;
+    for (key, value) in snapshot.scan(Some(b"a"), Some(b"z"))? {
         println!("{key:?}: {value:?}");
     }
 
@@ -230,9 +256,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The API will evolve as the implementation teaches us which abstractions
-are useful. Avoid designing every public API before the underlying
-behavior exists.
+The API will continue to evolve as the implementation teaches us which
+abstractions are useful. Avoid designing every public API before the
+underlying behavior exists.
 
 ------------------------------------------------------------------------
 
@@ -294,11 +320,15 @@ behavior exists.
   `wal`          Append-only, checksummed log and recovery
   `memtable`     Ordered in-memory key/value versions
   `sstable`      Immutable sorted files and block encoding
-  `iter`         Point/range iteration and merging
-  `version`      File metadata, version edits and manifest
-  `compaction`   Merge SSTables and remove obsolete versions safely
-  `fs`           Filesystem operations and crash simulation
-  `db`           Public API, recovery and orchestration
+  `version`      File metadata, complete-version manifest, `CURRENT`
+  `lsm`          Flush, full compaction, WAL replay and crash points
+  `snapshot`     Stable historical reads and range scans
+  `shared`       Thread-safe handle and background maintenance
+  `write_batch`  Atomic multi-key write groups
+  `options`      Durability policy, thresholds and fault injection
+  `db`           Bitcask engine, recovery and compaction
+  `server`       Bitcask TCP server
+  `lsm_server`   Dedicated LSM TCP server
 
 Start with a `BTreeMap` memtable. A custom skiplist is an optional
 advanced exercise, not a prerequisite for a working engine.
