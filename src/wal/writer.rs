@@ -55,6 +55,20 @@ impl WalWriter {
     /// either the write or the synchronization fails, the writer is poisoned
     /// because its position may no longer be a record boundary.
     pub fn append(&mut self, record: &WalRecord) -> Result<WalLocation, WalError> {
+        self.append_with_sync(record, true)
+    }
+
+    /// Appends one record and optionally synchronizes it to disk.
+    ///
+    /// With `sync = false`, the bytes are handed to the operating system but
+    /// are not forced to stable storage before the call returns. A later
+    /// [`WalWriter::reset`] (which uses `sync_all`) or file close still makes
+    /// the data durable according to the platform's normal rules.
+    pub fn append_with_sync(
+        &mut self,
+        record: &WalRecord,
+        sync: bool,
+    ) -> Result<WalLocation, WalError> {
         if self.poisoned {
             return Err(WalError::WriterPoisoned);
         }
@@ -77,14 +91,22 @@ impl WalWriter {
             return Err(error.into());
         }
 
-        // Version 1 durability policy: synchronize every insert.
-        if let Err(error) = self.file.sync_data() {
+        if sync {
+            if let Err(error) = self.file.sync_data() {
+                self.poisoned = true;
+
+                return Err(error.into());
+            }
+        } else if let Err(error) = self.file.flush() {
+            // `File` is not user-space buffered, but flushing keeps the
+            // contract explicit and surfaces an I/O error before the record
+            // is acknowledged.
             self.poisoned = true;
 
             return Err(error.into());
         }
 
-        // Publish the new offset only after successful synchronization.
+        // Publish the new offset only after the write has been accepted.
         self.current_offset = next_offset;
 
         Ok(WalLocation {

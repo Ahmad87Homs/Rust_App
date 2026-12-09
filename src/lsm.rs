@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::error::WalError;
 use crate::fs_util::sync_dir;
 use crate::memtable::{InternalKey, MAX_SEQUENCE, Memtable, ValueKind};
+use crate::options::{Options, SyncMode};
 use crate::snapshot::{ScanResult, Snapshot};
 use crate::sstable::{SSTableReader, SSTableWriter};
 use crate::time::unix_millis;
@@ -13,12 +14,19 @@ use crate::version::{FileMeta, Manifest, Version};
 use crate::wal::reader::WalReader;
 use crate::wal::record::WalRecord;
 use crate::wal::writer::WalWriter;
+use crate::write_batch::{BatchOperation, WriteBatch};
 
 /// Write-ahead log for unflushed memtable writes.
 const WAL_FILE_NAME: &str = "000001.wal";
 
 /// One byte of kind plus an eight-byte sequence number.
-const WAL_PAYLOAD_HEADER_LEN: usize = 9;
+const WAL_PAYLOAD_SINGLE_HEADER_LEN: usize = 9;
+
+/// Payload kind for an atomic batch record.
+const WAL_PAYLOAD_BATCH: u8 = 2;
+
+/// A decoded LSM operation: sequence, kind, user key, and value.
+type DecodedWalOperation = (u64, ValueKind, Vec<u8>, Vec<u8>);
 
 /// A small LSM database: a mutable memtable plus immutable SSTables.
 ///
@@ -37,10 +45,15 @@ pub struct LsmDb {
     wal_dirty: bool,
     next_sequence: u64,
     next_file_number: u64,
+    options: Options,
 }
 
 impl LsmDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
+        Self::open_with_options(path, Options::default())
+    }
+
+    pub fn open_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self, WalError> {
         let dir = path.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
@@ -66,6 +79,7 @@ impl LsmDb {
             wal_dirty: max_wal_sequence > 0,
             next_sequence: max_sequence.saturating_add(1),
             next_file_number: max_file_number.saturating_add(1),
+            options,
         };
 
         db.cleanup_unreferenced_files()?;
@@ -73,26 +87,67 @@ impl LsmDb {
         Ok(db)
     }
 
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), WalError> {
-        let sequence = self.allocate_sequence()?;
-        let payload = encode_wal_payload(sequence, ValueKind::Put, value);
-        let record = WalRecord::new(unix_millis()?, key.to_vec(), payload);
+        let mut batch = WriteBatch::new();
+        batch.put(key, value);
 
-        self.wal_writer.append(&record)?;
-        self.wal_dirty = true;
-        self.memtable.put(sequence, key.to_vec(), value.to_vec());
-
-        Ok(())
+        self.write(batch)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<(), WalError> {
-        let sequence = self.allocate_sequence()?;
-        let payload = encode_wal_payload(sequence, ValueKind::Delete, &[]);
-        let record = WalRecord::new(unix_millis()?, key.to_vec(), payload);
+        let mut batch = WriteBatch::new();
+        batch.delete(key);
 
-        self.wal_writer.append(&record)?;
+        self.write(batch)
+    }
+
+    /// Applies all operations in `batch` as one atomic write.
+    ///
+    /// The batch is appended as a single WAL record. Sequence numbers are only
+    /// advanced after that append succeeds, so a failed or torn write applies
+    /// either the whole batch or none of it.
+    pub fn write(&mut self, batch: WriteBatch) -> Result<(), WalError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        let operation_count = u64::try_from(batch.len())
+            .map_err(|_| WalError::InvalidRecord("batch is too large".to_string()))?;
+        let first_sequence = self.next_sequence;
+        let last_sequence = first_sequence
+            .checked_add(operation_count - 1)
+            .ok_or_else(|| WalError::InvalidRecord("batch sequence overflow".to_string()))?;
+
+        if last_sequence > MAX_SEQUENCE {
+            return Err(WalError::InvalidRecord(
+                "sequence number space is exhausted".to_string(),
+            ));
+        }
+
+        let payload = encode_batch_payload(first_sequence, batch.operations())?;
+        let record = WalRecord::new(unix_millis()?, Vec::new(), payload);
+        let sync = self.options.sync == SyncMode::Always;
+
+        self.wal_writer.append_with_sync(&record, sync)?;
         self.wal_dirty = true;
-        self.memtable.delete(sequence, key.to_vec());
+
+        for (sequence, operation) in (first_sequence..).zip(batch.into_operations()) {
+            match operation.kind {
+                ValueKind::Put => {
+                    self.memtable.put(sequence, operation.key, operation.value);
+                }
+
+                ValueKind::Delete => {
+                    self.memtable.delete(sequence, operation.key);
+                }
+            }
+        }
+
+        self.next_sequence = last_sequence.saturating_add(1);
 
         Ok(())
     }
@@ -298,19 +353,6 @@ impl LsmDb {
         self.next_sequence
     }
 
-    fn allocate_sequence(&mut self) -> Result<u64, WalError> {
-        if self.next_sequence > MAX_SEQUENCE {
-            return Err(WalError::InvalidRecord(
-                "sequence number space is exhausted".to_string(),
-            ));
-        }
-
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-
-        Ok(sequence)
-    }
-
     fn cleanup_unreferenced_files(&self) -> Result<(), WalError> {
         let referenced = self
             .version
@@ -388,22 +430,71 @@ fn remove_old_files(dir: &Path, version: &Version, new_number: u64) -> Result<()
     Ok(())
 }
 
-/// Encodes one LSM operation as `kind || sequence || value`.
+/// Encodes a batch as:
 ///
-/// The WAL record's key is the user key. Keeping the kind and sequence in the
-/// value lets the generic WAL layer stay unaware of LSM-specific metadata.
-fn encode_wal_payload(sequence: u64, kind: ValueKind, value: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(WAL_PAYLOAD_HEADER_LEN + value.len());
+/// ```text
+/// kind = 2 || first_sequence u64 || operation_count u32
+/// repeat: kind u8 || key_len u32 || key || value_len u32 || value
+/// ```
+fn encode_batch_payload(
+    first_sequence: u64,
+    operations: &[BatchOperation],
+) -> Result<Vec<u8>, WalError> {
+    let count = u32::try_from(operations.len())
+        .map_err(|_| WalError::InvalidRecord("too many operations in batch".to_string()))?;
+    let mut payload = Vec::new();
 
-    payload.push(kind as u8);
-    payload.extend_from_slice(&sequence.to_le_bytes());
-    payload.extend_from_slice(value);
+    payload.push(WAL_PAYLOAD_BATCH);
+    payload.extend_from_slice(&first_sequence.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
 
-    payload
+    for operation in operations {
+        payload.push(operation.kind as u8);
+
+        let key_len = u32::try_from(operation.key.len())
+            .map_err(|_| WalError::InvalidRecord("batch key is too large".to_string()))?;
+        payload.extend_from_slice(&key_len.to_le_bytes());
+        payload.extend_from_slice(&operation.key);
+
+        let value_len = u32::try_from(operation.value.len())
+            .map_err(|_| WalError::InvalidRecord("batch value is too large".to_string()))?;
+        payload.extend_from_slice(&value_len.to_le_bytes());
+        payload.extend_from_slice(&operation.value);
+    }
+
+    Ok(payload)
 }
 
-fn decode_wal_payload(payload: &[u8]) -> Result<(u64, ValueKind, &[u8]), WalError> {
-    if payload.len() < WAL_PAYLOAD_HEADER_LEN {
+/// Decodes either an old single-operation record or a batch record into
+/// `(sequence, kind, key, value)` operations.
+fn decode_wal_operations(record: &WalRecord) -> Result<Vec<DecodedWalOperation>, WalError> {
+    let payload = record.value();
+    let Some(kind) = payload.first().copied() else {
+        return Err(WalError::Corruption("empty LSM WAL payload".to_string()));
+    };
+
+    match kind {
+        0 | 1 => {
+            let (sequence, kind, value) = decode_single_payload(payload)?;
+
+            Ok(vec![(
+                sequence,
+                kind,
+                record.key().to_vec(),
+                value.to_vec(),
+            )])
+        }
+
+        WAL_PAYLOAD_BATCH => decode_batch_payload(payload),
+
+        other => Err(WalError::Corruption(format!(
+            "invalid LSM WAL payload kind {other}"
+        ))),
+    }
+}
+
+fn decode_single_payload(payload: &[u8]) -> Result<(u64, ValueKind, &[u8]), WalError> {
+    if payload.len() < WAL_PAYLOAD_SINGLE_HEADER_LEN {
         return Err(WalError::Corruption(
             "LSM WAL payload is shorter than its header".to_string(),
         ));
@@ -419,7 +510,7 @@ fn decode_wal_payload(payload: &[u8]) -> Result<(u64, ValueKind, &[u8]), WalErro
         }
     };
 
-    let sequence_bytes: [u8; 8] = payload[1..WAL_PAYLOAD_HEADER_LEN]
+    let sequence_bytes: [u8; 8] = payload[1..WAL_PAYLOAD_SINGLE_HEADER_LEN]
         .try_into()
         .map_err(|_| WalError::Corruption("invalid LSM WAL sequence".to_string()))?;
     let sequence = u64::from_le_bytes(sequence_bytes);
@@ -430,7 +521,134 @@ fn decode_wal_payload(payload: &[u8]) -> Result<(u64, ValueKind, &[u8]), WalErro
         )));
     }
 
-    Ok((sequence, kind, &payload[WAL_PAYLOAD_HEADER_LEN..]))
+    Ok((sequence, kind, &payload[WAL_PAYLOAD_SINGLE_HEADER_LEN..]))
+}
+
+fn decode_batch_payload(payload: &[u8]) -> Result<Vec<DecodedWalOperation>, WalError> {
+    const BATCH_HEADER_LEN: usize = 13;
+    const MIN_OPERATION_LEN: usize = 9;
+
+    if payload.len() < BATCH_HEADER_LEN {
+        return Err(WalError::Corruption(
+            "batch payload is shorter than its header".to_string(),
+        ));
+    }
+
+    let first_sequence = u64::from_le_bytes(
+        payload[1..9]
+            .try_into()
+            .map_err(|_| WalError::Corruption("invalid batch first sequence".to_string()))?,
+    );
+    let count =
+        usize::try_from(u32::from_le_bytes(payload[9..13].try_into().map_err(
+            |_| WalError::Corruption("invalid batch operation count".to_string()),
+        )?))
+        .map_err(|_| WalError::Corruption("batch operation count is too large".to_string()))?;
+
+    if count == 0 {
+        return Err(WalError::Corruption(
+            "batch contains no operations".to_string(),
+        ));
+    }
+
+    let count_u64 = u64::try_from(count)
+        .map_err(|_| WalError::Corruption("batch operation count is too large".to_string()))?;
+    let last_sequence = first_sequence
+        .checked_add(count_u64 - 1)
+        .ok_or_else(|| WalError::Corruption("batch sequence range overflows".to_string()))?;
+
+    if first_sequence == 0 || last_sequence > MAX_SEQUENCE {
+        return Err(WalError::Corruption(format!(
+            "batch sequence range {first_sequence}..={last_sequence} is out of range"
+        )));
+    }
+
+    let minimum_len = count
+        .checked_mul(MIN_OPERATION_LEN)
+        .and_then(|bytes| bytes.checked_add(BATCH_HEADER_LEN))
+        .ok_or_else(|| WalError::Corruption("batch size overflows".to_string()))?;
+
+    if payload.len() < minimum_len {
+        return Err(WalError::Corruption(
+            "batch is shorter than its operation count".to_string(),
+        ));
+    }
+
+    let mut operations = Vec::with_capacity(count);
+    let mut offset = BATCH_HEADER_LEN;
+
+    for sequence in (first_sequence..).take(count) {
+        let Some(kind_byte) = payload.get(offset).copied() else {
+            return Err(WalError::Corruption(
+                "batch operation is truncated".to_string(),
+            ));
+        };
+        offset += 1;
+
+        let kind = match kind_byte {
+            0 => ValueKind::Delete,
+            1 => ValueKind::Put,
+            other => {
+                return Err(WalError::Corruption(format!(
+                    "invalid batch operation kind {other}"
+                )));
+            }
+        };
+
+        let key_len = read_u32(payload, &mut offset)?;
+        let key_end = offset
+            .checked_add(key_len)
+            .ok_or_else(|| WalError::Corruption("batch key length overflows".to_string()))?;
+        let key = payload
+            .get(offset..key_end)
+            .ok_or_else(|| WalError::Corruption("batch key is truncated".to_string()))?
+            .to_vec();
+        offset = key_end;
+
+        let value_len = read_u32(payload, &mut offset)?;
+        let value_end = offset
+            .checked_add(value_len)
+            .ok_or_else(|| WalError::Corruption("batch value length overflows".to_string()))?;
+        let value = payload
+            .get(offset..value_end)
+            .ok_or_else(|| WalError::Corruption("batch value is truncated".to_string()))?
+            .to_vec();
+        offset = value_end;
+
+        if kind == ValueKind::Delete && !value.is_empty() {
+            return Err(WalError::Corruption(
+                "batch delete operation carries a value".to_string(),
+            ));
+        }
+
+        operations.push((sequence, kind, key, value));
+    }
+
+    if offset != payload.len() {
+        return Err(WalError::Corruption(
+            "batch payload has trailing bytes".to_string(),
+        ));
+    }
+
+    Ok(operations)
+}
+
+fn read_u32(data: &[u8], offset: &mut usize) -> Result<usize, WalError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| WalError::Corruption("batch field offset overflows".to_string()))?;
+    let bytes = data
+        .get(*offset..end)
+        .ok_or_else(|| WalError::Corruption("batch field is truncated".to_string()))?;
+    let value = u32::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| WalError::Corruption("invalid batch field".to_string()))?,
+    );
+
+    *offset = end;
+
+    usize::try_from(value).map_err(|_| WalError::Corruption("batch field is too large".to_string()))
 }
 
 /// Replays the WAL into `memtable` and truncates an incomplete final record.
@@ -447,19 +665,19 @@ fn replay_wal(path: &Path, memtable: &mut Memtable) -> Result<u64, WalError> {
     let mut max_sequence = 0;
 
     for entry in &scan.entries {
-        let (sequence, kind, value) = decode_wal_payload(entry.record.value())?;
+        for (sequence, kind, key, value) in decode_wal_operations(&entry.record)? {
+            match kind {
+                ValueKind::Put => {
+                    memtable.put(sequence, key, value);
+                }
 
-        match kind {
-            ValueKind::Put => {
-                memtable.put(sequence, entry.record.key().to_vec(), value.to_vec());
+                ValueKind::Delete => {
+                    memtable.delete(sequence, key);
+                }
             }
 
-            ValueKind::Delete => {
-                memtable.delete(sequence, entry.record.key().to_vec());
-            }
+            max_sequence = max_sequence.max(sequence);
         }
-
-        max_sequence = max_sequence.max(sequence);
     }
 
     // A torn final record was never acknowledged, so discarding it is safe.

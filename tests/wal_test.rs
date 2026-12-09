@@ -154,6 +154,25 @@ fn reset_truncates_the_log_and_allows_new_appends() {
 }
 
 #[test]
+fn append_without_sync_still_writes_a_readable_record() {
+    let path = temp_wal_path();
+    let record = WalRecord::new(1000, b"name".to_vec(), b"Ahmad".to_vec());
+
+    {
+        let mut writer = WalWriter::open(&path).unwrap();
+        writer.append_with_sync(&record, false).unwrap();
+    }
+
+    let mut reader = WalReader::open(&path).unwrap();
+    let scan = reader.scan().unwrap();
+
+    assert_eq!(scan.entries.len(), 1);
+    assert_eq!(scan.entries[0].record, record);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn reader_rejects_invalid_location_size() {
     let path = temp_wal_path();
 
