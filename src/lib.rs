@@ -3,6 +3,7 @@ pub mod error;
 mod fs_util;
 pub mod index;
 pub mod lsm;
+pub mod lsm_server;
 pub mod memtable;
 pub mod options;
 pub mod server;

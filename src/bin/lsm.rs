@@ -68,6 +68,29 @@ fn execute(line: &str, db: &mut LsmDb) -> (String, bool) {
                 Err(error) => (format!("ERROR {error}"), false),
             }
         }
+        "SCAN" => {
+            let start = parts.next().filter(|value| !value.is_empty());
+            let end = parts.next().filter(|value| !value.is_empty());
+
+            match db.scan(start.map(str::as_bytes), end.map(str::as_bytes)) {
+                Ok(entries) => {
+                    let mut response = String::new();
+
+                    for (key, value) in entries {
+                        response.push_str("ENTRY ");
+                        response.push_str(&String::from_utf8_lossy(&key));
+                        response.push(' ');
+                        response.push_str(&String::from_utf8_lossy(&value));
+                        response.push('\n');
+                    }
+
+                    response.push_str("END");
+
+                    (response, false)
+                }
+                Err(error) => (format!("ERROR {error}"), false),
+            }
+        }
         "FLUSH" => match db.flush() {
             Ok(_) => ("OK".to_string(), false),
             Err(error) => (format!("ERROR {error}"), false),
@@ -78,9 +101,10 @@ fn execute(line: &str, db: &mut LsmDb) -> (String, bool) {
         },
         "STATS" => (
             format!(
-                "STATS memtable={} sstables={}",
+                "STATS memtable={} sstables={} l0={}",
                 db.memtable_len(),
-                db.sstable_count()
+                db.sstable_count(),
+                db.l0_count()
             ),
             false,
         ),

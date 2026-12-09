@@ -165,8 +165,8 @@ output="$(run_session 'first session')"
 
 expect_lines "$output" \
     "PONG" \
-    "STATS memtable=0 sstables=2" \
-    "STATS memtable=0 sstables=1" \
+    "STATS memtable=0 sstables=2 l0=2" \
+    "STATS memtable=0 sstables=1 l0=0" \
     "VALUE Ali-v2" \
     "VALUE hello world" \
     "VALUE Sara" \
@@ -198,6 +198,8 @@ GET user:1
 GET user:2
 GET user:3
 GET greeting
+SCAN
+SCAN user:1 user:3
 STATS
 QUIT
 EOF
@@ -210,7 +212,12 @@ expect_lines "$output" \
     "NOT_FOUND" \
     "VALUE Omar" \
     "VALUE hello world" \
-    "STATS memtable=0 sstables=1" \
+    "ENTRY greeting hello world" \
+    "ENTRY user:1 Ali-v2" \
+    "ENTRY user:3 Omar" \
+    "ENTRY user:1 Ali-v2" \
+    "END" \
+    "STATS memtable=0 sstables=1 l0=0" \
     "BYE"
 
 # ---------------------------------------------------------------------------
@@ -230,7 +237,7 @@ output="$(run_session 'third session')"
 
 expect_lines "$output" \
     "VALUE Ali-v3" \
-    "STATS memtable=0 sstables=1" \
+    "STATS memtable=0 sstables=1 l0=0" \
     "BYE"
 
 expect_count "$output" "OK" 3
@@ -297,7 +304,7 @@ output="$(run_session 'WAL replay session')"
 expect_lines "$output" \
     "VALUE value" \
     "NOT_FOUND" \
-    "STATS memtable=2 sstables=1" \
+    "STATS memtable=2 sstables=1 l0=0" \
     "BYE"
 
 # ---------------------------------------------------------------------------
@@ -334,7 +341,7 @@ output="$(run_session 'WAL final session')"
 expect_lines "$output" \
     "VALUE value" \
     "NOT_FOUND" \
-    "STATS memtable=0 sstables=2" \
+    "STATS memtable=0 sstables=2 l0=1" \
     "BYE"
 
 printf '\n=== PASS: %d checks ===\n' "$CHECKS"
