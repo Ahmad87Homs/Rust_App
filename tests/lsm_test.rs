@@ -195,7 +195,7 @@ fn compaction_flushes_the_memtable_first() {
 }
 
 #[test]
-fn compaction_keeps_a_tombstone_that_survives_reopen() {
+fn compaction_drops_a_tombstone_safely_across_reopen() {
     let dir = temp_dir("lsm-compact-tombstone");
 
     {
@@ -209,9 +209,11 @@ fn compaction_keeps_a_tombstone_that_survives_reopen() {
 
         db.compact().unwrap();
 
-        assert_eq!(db.sstable_count(), 1);
+        assert_eq!(db.sstable_count(), 0);
         assert_eq!(db.get(b"a").unwrap(), None);
     }
+
+    assert_eq!(count_sstables(&dir), 0);
 
     {
         let db = LsmDb::open(&dir).unwrap();

@@ -1,12 +1,14 @@
-use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use crate::error::WalError;
+use crate::fs_util::sync_dir;
 use crate::memtable::{InternalKey, MAX_SEQUENCE, Memtable, ValueKind};
 use crate::sstable::{SSTableReader, SSTableWriter};
+use crate::time::unix_millis;
+use crate::version::{FileMeta, Manifest, Version};
 use crate::wal::reader::WalReader;
 use crate::wal::record::WalRecord;
 use crate::wal::writer::WalWriter;
@@ -22,12 +24,13 @@ const WAL_PAYLOAD_HEADER_LEN: usize = 9;
 /// Every write is appended to a write-ahead log and synchronized before it is
 /// applied to the memtable, so an acknowledged write survives a process exit
 /// even without an explicit [`LsmDb::flush`]. A flush moves the memtable into
-/// an SSTable and then truncates the log.
+/// an SSTable and then truncates the log. File lifecycle changes are published
+/// through an append-only manifest.
 pub struct LsmDb {
     dir: PathBuf,
     memtable: Memtable,
-    /// Newest table first.
-    sstables: Vec<SSTableReader>,
+    version: Arc<Version>,
+    manifest: Manifest,
     wal_writer: WalWriter,
     /// Whether the WAL may contain records not yet represented by an SSTable.
     wal_dirty: bool,
@@ -40,56 +43,33 @@ impl LsmDb {
         let dir = path.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
-        let mut files = Vec::new();
-
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.extension().and_then(|value| value.to_str()) != Some("sst") {
-                continue;
-            }
-
-            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let Ok(number) = stem.parse::<u64>() else {
-                continue;
-            };
-
-            files.push((number, path));
-        }
-
-        files.sort_by_key(|(number, _)| *number);
-
-        let mut sstables = Vec::new();
-        let mut max_sstable_sequence = 0;
-        let mut max_file_number = 0;
-
-        for (number, path) in files {
-            let reader = SSTableReader::open(&path)?;
-            max_sstable_sequence = max_sstable_sequence.max(reader.max_sequence());
-            max_file_number = max_file_number.max(number);
-            sstables.push(reader);
-        }
-
-        sstables.reverse();
+        let manifest = Manifest::open(&dir)?;
+        let version = Arc::new(Version::from_metas(&dir, manifest.current())?);
 
         let wal_path = dir.join(WAL_FILE_NAME);
         let mut memtable = Memtable::new();
         let max_wal_sequence = replay_wal(&wal_path, &mut memtable)?;
-        let wal_writer = WalWriter::open(&wal_path)?;
-        let max_sequence = max_sstable_sequence.max(max_wal_sequence);
+        let max_sequence = version.max_sequence().max(max_wal_sequence);
 
-        Ok(Self {
+        // Compute the next number before orphan cleanup so a deleted orphan's
+        // number is never reused.
+        let max_file_number = max_on_disk_file_number(&dir)?;
+        let wal_writer = WalWriter::open(&wal_path)?;
+
+        let db = Self {
             dir,
             memtable,
-            sstables,
+            version,
+            manifest,
             wal_writer,
             wal_dirty: max_wal_sequence > 0,
             next_sequence: max_sequence.saturating_add(1),
             next_file_number: max_file_number.saturating_add(1),
-        })
+        };
+
+        db.cleanup_unreferenced_files()?;
+
+        Ok(db)
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), WalError> {
@@ -125,16 +105,14 @@ impl LsmDb {
             return Ok(visible.map(|value| value.to_vec()));
         }
 
-        for table in &self.sstables {
-            if let Some(visible) = table.get(key, snapshot)? {
-                return Ok(visible);
-            }
+        if let Some(visible) = self.version.get(key, snapshot)? {
+            return Ok(visible);
         }
 
         Ok(None)
     }
 
-    /// Writes the current memtable to a new SSTable.
+    /// Writes the current memtable to a new level-0 SSTable.
     ///
     /// Returns `false` when the memtable was already empty.
     pub fn flush(&mut self) -> Result<bool, WalError> {
@@ -151,6 +129,8 @@ impl LsmDb {
 
         let entries = self.memtable.take_entries();
         let number = self.next_file_number;
+        self.next_file_number = number.saturating_add(1);
+
         let final_path = self.dir.join(format!("{number:06}.sst"));
         let tmp_path = self.dir.join(format!("{number:06}.sst.tmp"));
 
@@ -159,7 +139,8 @@ impl LsmDb {
                 fs::rename(&tmp_path, &final_path)?;
                 Ok(())
             })
-            .and_then(|()| SSTableReader::open(&final_path));
+            .and_then(|()| sync_dir(&self.dir))
+            .and_then(|()| SSTableReader::open(&final_path).map(Arc::new));
 
         let reader = match write_result {
             Ok(reader) => reader,
@@ -171,14 +152,19 @@ impl LsmDb {
             }
         };
 
-        if let Err(error) = sync_dir(&self.dir) {
-            let _ = fs::remove_file(&final_path);
+        let meta = FileMeta { number, level: 0 };
+        let new_version = self.version.with_file(meta, Arc::clone(&reader));
+        let metas = new_version.metas();
+
+        if let Err(error) = self.manifest.commit(&metas) {
+            // A failed manifest append may or may not have reached the disk.
+            // Leave the table in place and restore the memtable: recovery can
+            // either use the table or discard it as an orphan.
             self.memtable.restore_entries(entries);
             return Err(error);
         }
 
-        self.next_file_number += 1;
-        self.sstables.insert(0, reader);
+        self.version = Arc::new(new_version);
 
         // The SSTable is durable and installed, so the log records it covers
         // can be discarded. A crash between these two steps merely replays
@@ -189,105 +175,87 @@ impl LsmDb {
         Ok(true)
     }
 
-    /// Merges every SSTable into one, keeping the newest version of each user
-    /// key. Tombstones are retained: removing them without an atomic manifest
-    /// could resurrect an older value after a crash.
+    /// Merges every SSTable into one level-1 file.
+    ///
+    /// Because all files are merged into the bottom level in one version
+    /// install, tombstones and older versions can be dropped safely. A held
+    /// snapshot keeps its own in-memory readers, so deleting the old files does
+    /// not invalidate it.
     ///
     /// Returns `false` when there was nothing to compact.
     pub fn compact(&mut self) -> Result<bool, WalError> {
         self.flush()?;
 
-        if self.sstables.is_empty() {
+        let old_version = Arc::clone(&self.version);
+
+        if old_version.file_count() == 0 {
+            return Ok(false);
+        }
+        if old_version.l0_count() == 0 && old_version.file_count() == 1 {
             return Ok(false);
         }
 
-        let mut iterators: Vec<std::vec::IntoIter<(InternalKey, Vec<u8>)>> = self
-            .sstables
-            .iter()
-            .map(|table| table.entries().map(|entries| entries.into_iter()))
-            .collect::<Result<Vec<_>, WalError>>()?;
+        let mut entries = old_version.entries()?;
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+        let mut live = Vec::new();
+        let mut last_user_key: Option<Vec<u8>> = None;
+
+        for (key, value) in entries {
+            if last_user_key.as_deref() == Some(key.user_key()) {
+                continue;
+            }
+
+            last_user_key = Some(key.user_key().to_vec());
+
+            if key.kind() == ValueKind::Put {
+                live.push((key, value));
+            }
+        }
 
         let number = self.next_file_number;
+        self.next_file_number = number.saturating_add(1);
+
+        if live.is_empty() {
+            self.manifest.commit(&[])?;
+            self.version = Arc::new(Version::empty());
+            remove_old_files(&self.dir, &old_version, number)?;
+            sync_dir(&self.dir)?;
+
+            return Ok(true);
+        }
+
         let final_path = self.dir.join(format!("{number:06}.sst"));
         let tmp_path = self.dir.join(format!("{number:06}.sst.tmp"));
 
-        let mut wrote_any = false;
-        let write_result = (|| -> Result<(), WalError> {
-            let mut writer = SSTableWriter::create(&tmp_path)?;
-            let mut last_user_key: Option<Vec<u8>> = None;
+        let write_result = write_sstable(&tmp_path, &live)
+            .and_then(|()| {
+                fs::rename(&tmp_path, &final_path)?;
+                Ok(())
+            })
+            .and_then(|()| sync_dir(&self.dir))
+            .and_then(|()| SSTableReader::open(&final_path).map(Arc::new));
 
-            loop {
-                let mut best: Option<(usize, InternalKey)> = None;
-
-                for (index, iterator) in iterators.iter_mut().enumerate() {
-                    if let Some((key, _)) = iterator.as_slice().first() {
-                        let replace = match &best {
-                            None => true,
-                            Some((_, best_key)) => key.cmp(best_key) == Ordering::Less,
-                        };
-
-                        if replace {
-                            best = Some((index, key.clone()));
-                        }
-                    }
-                }
-
-                let Some((index, _)) = best else {
-                    break;
-                };
-
-                let (key, value) = iterators[index].next().ok_or_else(|| {
-                    WalError::Corruption("merge iterator ended unexpectedly".to_string())
-                })?;
-
-                if last_user_key.as_deref() != Some(key.user_key()) {
-                    writer.add(&key, &value)?;
-                    last_user_key = Some(key.user_key().to_vec());
-                    wrote_any = true;
-                }
-            }
-
-            writer.finish()?;
-
-            if !wrote_any {
-                fs::remove_file(&tmp_path)?;
-            }
-
-            Ok(())
-        })();
-
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(error);
-        }
-
-        let old_tables = if wrote_any {
-            fs::rename(&tmp_path, &final_path)?;
-
-            if let Err(error) = sync_dir(&self.dir) {
+        let reader = match write_result {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = fs::remove_file(&tmp_path);
                 let _ = fs::remove_file(&final_path);
                 return Err(error);
             }
-
-            let reader = match SSTableReader::open(&final_path) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    let _ = fs::remove_file(&final_path);
-                    return Err(error);
-                }
-            };
-
-            std::mem::replace(&mut self.sstables, vec![reader])
-        } else {
-            std::mem::take(&mut self.sstables)
         };
 
-        for table in old_tables {
-            let _ = fs::remove_file(table.path());
-        }
+        let new_version = Version::from_files(vec![(FileMeta { number, level: 1 }, reader)]);
+        let metas = new_version.metas();
 
+        // On failure the new table stays on disk for recovery while this
+        // handle continues serving the old version.
+        self.manifest.commit(&metas)?;
+
+        self.version = Arc::new(new_version);
+
+        remove_old_files(&self.dir, &old_version, number)?;
         sync_dir(&self.dir)?;
-        self.next_file_number += 1;
 
         Ok(true)
     }
@@ -297,7 +265,15 @@ impl LsmDb {
     }
 
     pub fn sstable_count(&self) -> usize {
-        self.sstables.len()
+        self.version.file_count()
+    }
+
+    pub fn l0_count(&self) -> usize {
+        self.version.l0_count()
+    }
+
+    pub fn level_count(&self, level: usize) -> usize {
+        self.version.level_count(level)
     }
 
     /// The sequence number that the next write will use.
@@ -317,6 +293,82 @@ impl LsmDb {
 
         Ok(sequence)
     }
+
+    fn cleanup_unreferenced_files(&self) -> Result<(), WalError> {
+        let referenced = self
+            .version
+            .metas()
+            .into_iter()
+            .map(|meta| meta.number)
+            .collect::<BTreeSet<_>>();
+
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let extension = path.extension().and_then(|value| value.to_str());
+
+            if extension == Some("tmp") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            if extension != Some("sst") {
+                continue;
+            }
+
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Ok(number) = stem.parse::<u64>() else {
+                continue;
+            };
+
+            if !referenced.contains(&number) {
+                fs::remove_file(&path)?;
+            }
+        }
+
+        sync_dir(&self.dir)?;
+
+        Ok(())
+    }
+}
+
+fn max_on_disk_file_number(dir: &Path) -> Result<u64, WalError> {
+    let mut max_number = 0;
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.extension().and_then(|value| value.to_str()) != Some("sst") {
+            continue;
+        }
+
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Ok(number) = stem.parse::<u64>() else {
+            continue;
+        };
+
+        max_number = max_number.max(number);
+    }
+
+    Ok(max_number)
+}
+
+fn remove_old_files(dir: &Path, version: &Version, new_number: u64) -> Result<(), WalError> {
+    for meta in version.metas() {
+        if meta.number == new_number {
+            continue;
+        }
+
+        let path = dir.join(format!("{:06}.sst", meta.number));
+        let _ = fs::remove_file(path);
+    }
+
+    Ok(())
 }
 
 /// Encodes one LSM operation as `kind || sequence || value`.
@@ -403,15 +455,6 @@ fn replay_wal(path: &Path, memtable: &mut Memtable) -> Result<u64, WalError> {
     Ok(max_sequence)
 }
 
-fn unix_millis() -> Result<u64, WalError> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_millis();
-
-    u64::try_from(millis).map_err(|_| WalError::InvalidRecord("timestamp overflow".to_string()))
-}
-
 fn write_sstable(path: &Path, entries: &[(InternalKey, Vec<u8>)]) -> Result<(), WalError> {
     let mut writer = SSTableWriter::create(path)?;
 
@@ -420,16 +463,4 @@ fn write_sstable(path: &Path, entries: &[(InternalKey, Vec<u8>)]) -> Result<(), 
     }
 
     writer.finish()
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<(), WalError> {
-    std::fs::File::open(dir)?.sync_all()?;
-
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<(), WalError> {
-    Ok(())
 }
