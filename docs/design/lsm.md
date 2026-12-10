@@ -2,7 +2,7 @@
 
 This note records the core durability and concurrency decisions in the
 implemented LSM engine. It describes the current code, not the optional
-advanced extensions in the README roadmap.
+extensions listed as out of scope in the README.
 
 ## Scope
 
