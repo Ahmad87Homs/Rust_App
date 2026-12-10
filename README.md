@@ -1,5 +1,7 @@
 # mini-lsm
 
+[![CI](https://github.com/Ahmad87Homs/Rust_App/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ahmad87Homs/Rust_App/actions/workflows/ci.yml)
+
 A crash-safe, embedded LSM-tree key-value storage engine in Rust,
 developed incrementally as a practical systems-Rust learning project.
 
@@ -52,6 +54,10 @@ bash scripts/e2e.sh            # Bitcask engine + TCP server + log compaction
 bash scripts/lsm_e2e.sh        # LSM WAL replay, snapshots, scans, flush, compaction
 bash scripts/lsm_server_e2e.sh # LSM TCP server, restart, WAL and manifest recovery
 ```
+
+GitHub Actions runs formatting, Clippy, build, all Rust tests, and the three
+end-to-end scripts on pushes to `main` and `Traits`. Pull requests targeting
+`main` run the same checks.
 
 ### LSM write-ahead log
 
