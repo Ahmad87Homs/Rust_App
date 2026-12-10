@@ -2,6 +2,7 @@
 name = "mini_lsm"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 crc32fast = "1.5.6"

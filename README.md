@@ -719,5 +719,4 @@ The detailed LSM durability and recovery decisions are documented in
 
 ## License
 
-No license has been selected yet. Choose MIT or Apache-2.0 before distributing
-the project.
+MIT. See [`LICENSE`](LICENSE).
